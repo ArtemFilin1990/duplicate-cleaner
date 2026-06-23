@@ -61,6 +61,8 @@
   .group{display:flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--line);
     border-radius:12px;padding:8px 12px;box-shadow:var(--shadow)}
   .group label.lbl{font-size:12px;color:var(--muted);font-weight:600}
+  .group input[type=text].text-filter{flex:0 1 280px;min-width:180px;padding:7px 10px;font-size:13px}
+  .filter-actions{gap:8px}
   select{font-family:inherit;font-size:13px;border:1px solid var(--line);border-radius:8px;padding:7px 8px;background:#fff;color:var(--ink)}
   .check{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--ink);cursor:pointer;user-select:none}
   .check input{width:16px;height:16px;accent-color:var(--brand)}
@@ -80,6 +82,7 @@
     border-radius:12px;padding:11px 16px;margin-bottom:14px;box-shadow:var(--shadow)}
   .summary .stat b{font-size:15px}
   .summary .stat span{color:var(--muted);font-size:12.5px}
+  .summary .note{font-size:12px;color:var(--muted)}
 
   .grp{margin-bottom:14px;overflow:hidden}
   .grp-head{display:flex;align-items:center;gap:12px;padding:13px 16px;cursor:pointer;background:#fbfcfe;border-bottom:1px solid var(--line)}
@@ -91,6 +94,7 @@
   .badge{font-size:11.5px;font-weight:600;padding:3px 9px;border-radius:999px;background:#eef1f7;color:var(--muted)}
   .badge.waste{background:#fff7ed;color:var(--warn)}
   .badge.gdoc{background:#ecfeff;color:#0e7490}
+  .badge.reason{background:#eff6ff;color:#1d4ed8}
 
   .row{display:flex;align-items:center;gap:12px;padding:10px 16px;border-bottom:1px solid #f1f3f8}
   .row:last-child{border-bottom:none}
@@ -181,6 +185,7 @@
         <label class="lbl">Дубликаты по</label>
         <select id="mode">
           <option value="hash">содержимому (хеш)</option>
+          <option value="name_type_size">имени + типу + размеру</option>
           <option value="name_size">имени + размеру</option>
           <option value="name">имени</option>
           <option value="size">размеру</option>
@@ -195,7 +200,11 @@
           <option value="">— правило —</option>
           <option value="keepNewest">оставить самый новый</option>
           <option value="keepOldest">оставить самый старый</option>
+          <option value="keepModifiedNewest">оставить недавно изменённый</option>
+          <option value="keepModifiedOldest">оставить давно не изменённый</option>
           <option value="keepLargest">оставить самый большой</option>
+          <option value="keepSmallest">оставить самый маленький</option>
+          <option value="keepShortestPath">оставить с коротким путём</option>
         </select>
         <button id="btnApplyRule" class="btn">Применить</button>
       </div>
@@ -210,9 +219,17 @@
         <label class="lbl">Размер</label>
         <div class="chips" id="sizeChips"></div>
       </div>
+      <div class="group">
+        <label class="lbl" for="textFilter">Поиск</label>
+        <input id="textFilter" class="text-filter" type="text" placeholder="имя, путь, MIME или MD5" />
+      </div>
+      <div class="group filter-actions">
+        <button id="btnResetFilters" class="btn">Сбросить фильтры</button>
+      </div>
     </div>
 
     <div id="summary" class="summary hidden">
+      <div class="stat"><b id="stFiles">0</b> <span>файлов</span></div>
       <div class="stat"><b id="stGroups">0</b> <span>групп</span></div>
       <div class="stat"><b id="stDup">0</b> <span>дубликатов</span></div>
       <div class="stat"><b id="stWaste">0</b> <span>лишнего места</span></div>
@@ -261,7 +278,7 @@ const LS_CLIENT = 'dc_client_id';
 
 const state = {
   files: [], groups: [], selection: new Set(),
-  cats: new Set(), sizes: new Set(),
+  cats: new Set(), sizes: new Set(), query: '',
   folderCache: {}, parentNameByFile: {},
   scanning: false, demo: false,
 };
@@ -306,6 +323,9 @@ function disconnect(){
   if(!state.demo && accessToken && gisReady()){ try{google.accounts.oauth2.revoke(accessToken,()=>{});}catch(e){} }
   accessToken=null; tokenExpiry=0; account=null; state.demo=false;
   state.files=[]; state.groups=[]; state.selection.clear();
+  state.cats.clear(); state.sizes.clear(); state.query='';
+  if($('textFilter')) $('textFilter').value='';
+  document.querySelectorAll('.chip.on').forEach(c=>c.classList.remove('on'));
   document.body.classList.remove('demo');
   $('btnScan').disabled=false; $('btnScan').textContent='🔍 Сканировать Диск'; $('onlyMine').disabled=false;
   renderDisconnected(); toast('Отключено');
@@ -339,6 +359,7 @@ function buildQuery(){
 async function scanDrive(){
   if(state.scanning || state.demo) return;
   state.scanning=true; state.files=[]; state.selection.clear();
+  state.folderCache={}; state.parentNameByFile={};
   $('btnScan').disabled=true; renderScanning(0);
   try{
     let pageToken=null;
@@ -395,18 +416,52 @@ function rebuildGroups(){
   const live=new Set(state.files.map(f=>f.id));
   [...state.selection].forEach(id=>{ if(!live.has(id)) state.selection.delete(id); });
 }
-function visibleGroups(){ return DC.visibleGroups(state.groups, state.cats, state.sizes); }
+function visibleGroups(){ return DC.visibleGroups(state.groups, state.cats, state.sizes, state.query); }
+function pruneSelectionToGroups(groups){
+  const visibleIds=new Set();
+  groups.forEach(g=>g.vfiles.forEach(f=>visibleIds.add(f.id)));
+  let dropped=0;
+  [...state.selection].forEach(id=>{ if(!visibleIds.has(id)){ state.selection.delete(id); dropped++; } });
+  return dropped;
+}
 function applyAutoRule(rule){
   if(!rule){toast('Выберите правило','warn');return;}
   state.selection = DC.autoSelect(visibleGroups(), rule);
   render(); toast('Выбрано к удалению: '+state.selection.size,'ok');
 }
 function protectedSelection(){ return DC.protectSelect(state.groups, state.selection); }
+function resetFilters(){
+  state.cats.clear(); state.sizes.clear(); state.query='';
+  $('textFilter').value='';
+  document.querySelectorAll('.chip.on').forEach(c=>c.classList.remove('on'));
+  render();
+}
 
 /* =========================================================================
    Удаление (Drive Batch API; в демо — имитация)
    ========================================================================= */
 function chunk(arr,n){const out=[];for(let i=0;i<arr.length;i+=n)out.push(arr.slice(i,i+n));return out;}
+async function fetchBatch(body, boundary){
+  let attempt=0, did401=false;
+  while(true){
+    await ensureFreshToken();
+    let r;
+    try{
+      r=await fetch('https://www.googleapis.com/batch/drive/v3',{method:'POST',
+        headers:{Authorization:'Bearer '+accessToken,'Content-Type':'multipart/mixed; boundary='+boundary}, body});
+    }catch(e){
+      if(attempt<3){ await sleep(700*(attempt+1)); attempt++; continue; }
+      throw e;
+    }
+    if(r.status===401 && !did401){ did401=true; accessToken=null; await requestToken(''); continue; }
+    if((r.status===403 || r.status===429 || r.status>=500) && attempt<4){
+      const retryAfter=Number(r.headers.get('Retry-After')||0);
+      await sleep(retryAfter ? retryAfter*1000 : Math.min(16000, 800*Math.pow(2,attempt)));
+      attempt++; continue;
+    }
+    return r;
+  }
+}
 async function deleteFiles(ids, permanent, onProgress){
   const result={ok:0,fail:0,okIds:new Set(),errors:[]};
   if(state.demo){
@@ -420,17 +475,21 @@ async function deleteFiles(ids, permanent, onProgress){
     const boundary='batch_dc_'+Math.random().toString(36).slice(2)+Date.now().toString(36);
     let body='';
     for(const id of c){
-      body+='--'+boundary+'\r\n'+'Content-Type: application/http\r\n'+'Content-ID: '+id+'\r\n\r\n';
-      if(permanent){ body+='DELETE /drive/v3/files/'+id+'\r\n\r\n'; }
-      else{ body+='PATCH /drive/v3/files/'+id+'\r\n'+'Content-Type: application/json\r\n\r\n'+JSON.stringify({trashed:true})+'\r\n\r\n'; }
+      const safeId=encodeURIComponent(id);
+      body+='--'+boundary+'\r\n'+'Content-Type: application/http\r\n'+'Content-ID: <'+id+'>\r\n\r\n';
+      if(permanent){ body+='DELETE /drive/v3/files/'+safeId+'\r\n\r\n'; }
+      else{ body+='PATCH /drive/v3/files/'+safeId+'\r\n'+'Content-Type: application/json\r\n\r\n'+JSON.stringify({trashed:true})+'\r\n\r\n'; }
     }
     body+='--'+boundary+'--';
     let r;
     try{
-      r=await fetch('https://www.googleapis.com/batch/drive/v3',{method:'POST',
-        headers:{Authorization:'Bearer '+accessToken,'Content-Type':'multipart/mixed; boundary='+boundary}, body});
+      r=await fetchBatch(body,boundary);
     }catch(e){ c.forEach(id=>{result.fail++;result.errors.push(id+': сеть');}); done+=c.length; onProgress&&onProgress(done,ids.length); continue; }
     const text=await r.text();
+    if(!r.ok){
+      c.forEach(id=>{result.fail++;result.errors.push(id+': batch '+r.status);});
+      done+=c.length; onProgress&&onProgress(done,ids.length); continue;
+    }
     const parsed=DC.parseBatchResponse(text);
     parsed.okIds.forEach(id=>{result.ok++; result.okIds.add(id);});
     parsed.fails.forEach(fl=>{result.fail++; result.errors.push(fl.id+': '+fl.code);});
@@ -489,8 +548,10 @@ function renderEmptyState(icon,title,sub){
 function render(){
   if(!state.files.length){ $('summary').classList.add('hidden'); return; }
   const groups=visibleGroups();
+  pruneSelectionToGroups(groups);
   let dup=0, waste=0;
-  groups.forEach(g=>{ dup+=g.vfiles.length; const sz=Number(g.vfiles[0].size||0); waste+=sz*(g.vfiles.length-1); });
+  groups.forEach(g=>{ dup+=g.vfiles.length; waste+=DC.groupWaste(g.vfiles); });
+  $('stFiles').textContent=state.files.length;
   $('stGroups').textContent=groups.length; $('stDup').textContent=dup; $('stWaste').textContent=fmtBytes(waste);
   refreshSummary(); $('summary').classList.remove('hidden');
 
@@ -500,13 +561,14 @@ function render(){
 
   for(const g of groups){
     const card=el('div','card grp'); const head=el('div','grp-head');
-    const nFiles=g.vfiles.length; const sz=Number(g.vfiles[0].size||0);
-    const label=(mode==='size' && !g.gdoc) ? fmtBytes(sz) : esc(g.name||'(без имени)');
+    const nFiles=g.vfiles.length; const wasteBytes=DC.groupWaste(g.vfiles);
+    const label=(mode==='size' && !g.gdoc) ? fmtBytes(g.size) : esc(g.name||'(без имени)');
     head.innerHTML='<span class="twi">▼</span>'+
       '<span class="grp-title">'+label+'</span>'+
       (g.gdoc?'<span class="badge gdoc">Google-документ</span>':'')+
+      '<span class="badge reason">'+esc(g.reason||'группа')+'</span>'+
       '<span class="badge">'+nFiles+' шт.</span>'+
-      (sz? '<span class="badge waste">−'+fmtBytes(sz*(nFiles-1))+'</span>':'');
+      (wasteBytes? '<span class="badge waste">−'+fmtBytes(wasteBytes)+'</span>':'');
     head.addEventListener('click',()=>card.classList.toggle('closed'));
     card.appendChild(head);
     const body=el('div','grp-body');
@@ -559,13 +621,16 @@ async function openInspector(f){
 }
 
 function openConfirm(){
+  pruneSelectionToGroups(visibleGroups());
   const {ids,adjusted}=protectedSelection();
   if(ids.length===0){toast('Нечего удалять','warn');return;}
   let size=0; ids.forEach(id=>{const f=state.files.find(x=>x.id===id); if(f)size+=Number(f.size||0);});
   const permanent=$('permanent').checked;
+  const batches=Math.ceil(ids.length/50);
   $('confTitle').textContent= state.demo?'Удаление (демо)': (permanent?'Удалить навсегда?':'Переместить в Корзину?');
   let html='<p>Будет '+(state.demo?'удалено локально (демо)':(permanent?'<span class="danger-text">удалено навсегда</span>':'перемещено в Корзину'))+': <b>'+ids.length+'</b> файл(ов).</p>'+
-           '<p>Освободится примерно: <b>'+fmtBytes(size)+'</b>.</p>';
+           '<p>Освободится примерно: <b>'+fmtBytes(size)+'</b>.</p>'+
+           (!state.demo?'<div class="infobox">Запрос будет отправлен через Drive Batch API: '+batches+' пакет(а/ов) до 50 файлов.</div>':'');
   if(adjusted>0) html+='<div class="warnbox">⚠️ В '+adjusted+' групп(е/ах) были выбраны все файлы. Чтобы не потерять оригинал, в каждой такой группе автоматически оставлен самый новый файл.</div>';
   if(state.demo) html+='<div class="infobox">🎬 Демо-режим: ничего не отправляется в Google Диск — файлы лишь убираются из списка.</div>';
   else if(permanent) html+='<div class="warnbox">⚠️ Безвозвратное удаление: файлы нельзя будет восстановить из Корзины.</div>';
@@ -595,13 +660,14 @@ function loadDemo(){
   state.demo=true; account={displayName:'Демо-режим'};
   state.files=DC.sampleFiles(); state.parentNameByFile={};
   state.files.forEach(f=>{ state.parentNameByFile[f.id]=f._parent||''; });
-  state.selection.clear(); state.cats.clear(); state.sizes.clear();
+  state.selection.clear(); state.cats.clear(); state.sizes.clear(); state.query='';
+  $('textFilter').value='';
   document.querySelectorAll('.chip.on').forEach(c=>c.classList.remove('on'));
   document.body.classList.add('demo');
   $('welcome').classList.add('hidden'); $('workspace').classList.remove('hidden');
   $('btnConnect').classList.add('hidden'); $('btnDisconnect').classList.remove('hidden');
   $('accWho').textContent=account.displayName; $('accWho').classList.remove('hidden');
-  $('btnScan').disabled=true; $('btnScan').textContent='🎬 Демо-данные'; $('onlyMine').disabled=true;
+  $('btnScan').disabled=false; $('btnScan').textContent='↻ Сбросить демо'; $('onlyMine').disabled=true;
   $('mode').value='hash';
   rebuildGroups(); render();
   toast('Демо: '+state.files.length+' файлов; группировка/фильтры/удаление работают на реальном движке','ok');
@@ -619,10 +685,12 @@ $('btnConnect').addEventListener('click',()=>{ if(!CLIENT_ID){toast('Снача�
 $('btnDisconnect').addEventListener('click',disconnect);
 $('btnDemo').addEventListener('click',loadDemo);
 $('btnDemoHero').addEventListener('click',loadDemo);
-$('btnScan').addEventListener('click',scanDrive);
+$('btnScan').addEventListener('click',()=>{ if(state.demo) loadDemo(); else scanDrive(); });
 $('mode').addEventListener('change',()=>{ if(state.files.length){ rebuildGroups(); render(); } });
 $('btnApplyRule').addEventListener('click',()=>applyAutoRule($('autoRule').value));
 $('btnClearSel').addEventListener('click',()=>{ state.selection.clear(); render(); });
+$('textFilter').addEventListener('input',e=>{ state.query=e.target.value; render(); });
+$('btnResetFilters').addEventListener('click',resetFilters);
 $('btnDelete').addEventListener('click',openConfirm);
 $('btnConfirmDelete').addEventListener('click',doDelete);
 

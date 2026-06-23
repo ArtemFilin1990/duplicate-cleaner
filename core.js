@@ -21,6 +21,7 @@
     {id:'10to100', label:'10–100 МБ', min:10*MB,    max:100*MB},
     {id:'100to200',label:'100–200 МБ',min:100*MB,   max:200*MB},
     {id:'gt200',   label:'>200 МБ',   min:200*MB,   max:Infinity},
+    {id:'unknown', label:'без размера', min:null,   max:null},
   ];
 
   function categoryOf(m){
@@ -34,19 +35,60 @@
     return 'other';
   }
   function sizeBucket(size){
-    if(size==null) return null;
+    if(size==null) return 'unknown';
     const s=Number(size);
-    for(const b of SIZES){ if(s>=b.min && s<b.max) return b.id; }
+    if(!Number.isFinite(s) || s<0) return 'unknown';
+    for(const b of SIZES){ if(b.min!=null && s>=b.min && s<b.max) return b.id; }
     return 'gt200';
   }
   function isGoogleDoc(f){ return (f.mimeType||'').startsWith('application/vnd.google-apps'); }
-  function gdocKey(f){ return 'g:'+(f.name||'')+'|'+(f.mimeType||''); }
+  function normalizedName(f){ return String((f&&f.name)||'').trim().replace(/\s+/g,' ').toLocaleLowerCase(); }
+  function gdocKey(f){ return 'g:'+normalizedName(f)+'|'+(f.mimeType||''); }
+  function displayName(files){
+    const first=(files[0]&&files[0].name)||'';
+    return files.every(f=>(f.name||'')===first) ? first : first+' и похожие';
+  }
+  function fileBytes(f){ return Math.max(0, Number((f&&f.size)||0) || 0); }
+  function totalBytes(files){ return files.reduce((sum,f)=>sum+fileBytes(f),0); }
+  function groupWaste(files){
+    if(!files || files.length<2) return 0;
+    const total=totalBytes(files);
+    const keep=Math.max(...files.map(fileBytes));
+    return Math.max(0, total-keep);
+  }
+  function groupKind(key){
+    if(key.startsWith('h:')) return 'hash';
+    if(key.startsWith('g:')) return 'gdoc';
+    if(key.startsWith('nts:')) return 'name_type_size';
+    if(key.startsWith('ns:')) return 'name_size';
+    if(key.startsWith('n:')) return 'name';
+    if(key.startsWith('s:')) return 'size';
+    return 'unknown';
+  }
+  function groupLabel(kind){
+    return {
+      hash:'одинаковый MD5',
+      gdoc:'Google-документ',
+      name_type_size:'имя + тип + размер',
+      name_size:'имя + размер',
+      name:'имя',
+      size:'размер'
+    }[kind] || kind;
+  }
 
   /** Ключ группировки. null => файл не участвует в данном режиме. */
   function keyFor(f, mode){
-    if(mode==='hash')      return f.md5Checksum ? 'h:'+f.md5Checksum : gdocKey(f);
-    if(mode==='name_size'){ if(f.size==null) return null; return 'ns:'+f.name+'|'+f.size; }
-    if(mode==='name')      return 'n:'+f.name;
+    if(mode==='hash'){
+      if(f.md5Checksum) return 'h:'+String(f.md5Checksum).toLocaleLowerCase();
+      return isGoogleDoc(f) ? gdocKey(f) : null;
+    }
+    if(mode==='name_type_size'){
+      if(isGoogleDoc(f)) return gdocKey(f);
+      if(f.size==null) return null;
+      return 'nts:'+normalizedName(f)+'|'+(f.mimeType||'')+'|'+f.size;
+    }
+    if(mode==='name_size'){ if(f.size==null) return null; return 'ns:'+normalizedName(f)+'|'+f.size; }
+    if(mode==='name')      return 'n:'+normalizedName(f);
     if(mode==='size'){      if(f.size==null) return null; return 's:'+f.size; }
     return null;
   }
@@ -62,31 +104,86 @@
     const groups=[];
     for(const [k,fs] of map){
       if(fs.length<2) continue;
-      const gdoc=k.startsWith('g:');
-      const size=Number(fs[0].size||0);
-      groups.push({key:k, files:fs, gdoc, size, waste:size*(fs.length-1), name:fs[0].name||''});
+      const kind=groupKind(k);
+      const sorted=fs.slice().sort(compareFiles);
+      const gdoc=kind==='gdoc';
+      const size=Math.max(...sorted.map(fileBytes));
+      groups.push({
+        key:k, files:sorted, kind, reason:groupLabel(kind), gdoc,
+        size, bytes:totalBytes(sorted), waste:groupWaste(sorted), name:displayName(sorted)
+      });
     }
     groups.sort((a,b)=> b.waste-a.waste || b.files.length-a.files.length);
     return groups;
   }
 
-  function fileVisible(f, cats, sizes){
+  function matchesQuery(f, query){
+    const q=String(query||'').trim().toLocaleLowerCase();
+    if(!q) return true;
+    return [f.name, f.mimeType, f.md5Checksum, f._path, f._parent]
+      .some(v=>String(v||'').toLocaleLowerCase().includes(q));
+  }
+  function fileVisible(f, cats, sizes, query){
     if(cats && cats.size && !cats.has(categoryOf(f.mimeType))) return false;
-    if(sizes && sizes.size){ const b=sizeBucket(f.size); if(b==null || !sizes.has(b)) return false; }
+    if(sizes && sizes.size){ const b=sizeBucket(f.size); if(!sizes.has(b)) return false; }
+    if(!matchesQuery(f, query)) return false;
     return true;
   }
   /** Группы с учётом фильтров; добавляет vfiles, оставляет группы с >=2 видимыми. */
-  function visibleGroups(groups, cats, sizes){
+  function visibleGroups(groups, cats, sizes, query){
     return groups
-      .map(g=>Object.assign({}, g, {vfiles:g.files.filter(f=>fileVisible(f,cats,sizes))}))
+      .map(g=>Object.assign({}, g, {
+        vfiles:g.files.filter(f=>fileVisible(f,cats,sizes,query))
+      }))
       .filter(g=>g.vfiles.length>=2);
+  }
+
+  function timeMs(value, missing){
+    const t=Date.parse(value||'');
+    if(Number.isFinite(t)) return t;
+    return missing==='future' ? Infinity : -Infinity;
+  }
+  function pathLen(f){
+    const p=String(f._path || f._parent || f.name || '');
+    return p.length || 999999;
+  }
+  function firstNonZero(list){
+    for(const n of list){ if(n>0) return 1; if(n<0) return -1; }
+    return 0;
+  }
+  function compareFiles(a,b){
+    return firstNonZero([
+      String(a.name||'').localeCompare(String(b.name||''), 'ru'),
+      pathLen(a)-pathLen(b),
+      timeMs(b.modifiedTime)-timeMs(a.modifiedTime),
+      String(a.id||'').localeCompare(String(b.id||''), 'ru')
+    ]);
+  }
+  function compareKeep(a,b,rule){
+    const primary = {
+      keepNewest: timeMs(a.createdTime)-timeMs(b.createdTime),
+      keepOldest: timeMs(b.createdTime,'future')-timeMs(a.createdTime,'future'),
+      keepModifiedNewest: timeMs(a.modifiedTime)-timeMs(b.modifiedTime),
+      keepModifiedOldest: timeMs(b.modifiedTime,'future')-timeMs(a.modifiedTime,'future'),
+      keepLargest: fileBytes(a)-fileBytes(b),
+      keepSmallest: fileBytes(b)-fileBytes(a),
+      keepShortestPath: pathLen(b)-pathLen(a),
+    }[rule];
+    return firstNonZero([
+      primary==null ? fileBytes(a)-fileBytes(b) : primary,
+      timeMs(a.modifiedTime)-timeMs(b.modifiedTime),
+      timeMs(a.createdTime)-timeMs(b.createdTime),
+      fileBytes(a)-fileBytes(b),
+      pathLen(b)-pathLen(a),
+      String(b.id||'').localeCompare(String(a.id||''), 'ru')
+    ]);
   }
 
   /** Какой файл оставить по правилу. */
   function pickKeep(files, rule){
-    if(rule==='keepNewest') return files.reduce((a,b)=> new Date(a.createdTime)>=new Date(b.createdTime)?a:b);
-    if(rule==='keepOldest') return files.reduce((a,b)=> new Date(a.createdTime)<=new Date(b.createdTime)?a:b);
-    return files.reduce((a,b)=> Number(a.size||0)>=Number(b.size||0)?a:b); // keepLargest
+    const list=(files||[]).filter(Boolean);
+    if(!list.length) return null;
+    return list.reduce((best,f)=> compareKeep(f,best,rule)>0 ? f : best);
   }
   /** Множество id к удалению по правилу (в каждой группе остаётся один). */
   function autoSelect(vgroups, rule){
@@ -95,7 +192,7 @@
       const files=g.vfiles||g.files;
       if(files.length<2) continue;
       const keep=pickKeep(files, rule);
-      files.forEach(f=>{ if(f.id!==keep.id) sel.add(f.id); });
+      if(keep) files.forEach(f=>{ if(f.id!==keep.id) sel.add(f.id); });
     }
     return sel;
   }
@@ -107,7 +204,7 @@
       const sel=ids.filter(id=>adj.has(id));
       if(sel.length>0 && sel.length===ids.length){
         const keep=pickKeep(g.files,'keepNewest');
-        adj.delete(keep.id); adjusted++;
+        if(keep){ adj.delete(keep.id); adjusted++; }
       }
     }
     return {ids:[...adj], adjusted};
@@ -118,12 +215,12 @@
     const okIds=new Set(); const fails=[];
     const parts=String(text||'').split(/Content-Type:\s*application\/http/i).slice(1);
     for(const p of parts){
-      const idm=p.match(/Content-ID:\s*response-([^\r\n;]+)/i);
-      const sm =p.match(/HTTP\/\d\.\d\s+(\d{3})/);
+      const idm=p.match(/Content-ID:\s*([^\r\n;]+)/i);
+      const sm =p.match(/HTTP\/\d(?:\.\d)?\s+(\d{3})([^\r\n]*)/);
       const code=sm?parseInt(sm[1],10):0;
-      const id=idm?idm[1].trim():null;
+      const id=idm?idm[1].trim().replace(/^<|>$/g,'').replace(/^response-/i,'').replace(/^<|>$/g,''):null;
       if(code>=200 && code<300){ if(id) okIds.add(id); }
-      else fails.push({id:id||'?', code:code||0});
+      else fails.push({id:id||'?', code:code||0, status:sm?sm[2].trim():''});
     }
     return {okIds, fails, parts:parts.length};
   }
@@ -169,6 +266,20 @@
       {id:'E2', name:'backup.zip', mimeType:'application/zip', size:50*MB, md5Checksum:'EEE555',
        createdTime:'2026-02-21T10:00:00Z', modifiedTime:'2026-02-21T10:00:00Z',
        webViewLink:'#E2', _path:'/Мой диск/Архивы/old/backup.zip', _parent:'old'},
+      // Группа F: обычные файлы без md5 — в hash-режиме не группируются, но видны в name_size
+      {id:'F1', name:'draft.txt', mimeType:'text/plain', size:2*1024, md5Checksum:null,
+       createdTime:'2026-01-05T10:00:00Z', modifiedTime:'2026-01-05T10:00:00Z',
+       webViewLink:'#F1', _path:'/Мой диск/Заметки/draft.txt', _parent:'Заметки'},
+      {id:'F2', name:'draft.txt', mimeType:'text/plain', size:2*1024, md5Checksum:null,
+       createdTime:'2026-01-06T10:00:00Z', modifiedTime:'2026-01-06T10:00:00Z',
+       webViewLink:'#F2', _path:'/Мой диск/Заметки/копии/draft.txt', _parent:'копии'},
+      // Группа G: исходный код <1 МБ — для проверки категории и текстового поиска
+      {id:'G1', name:'app.js', mimeType:'application/javascript', size:48*1024, md5Checksum:'GGG777',
+       createdTime:'2026-06-03T10:00:00Z', modifiedTime:'2026-06-05T10:00:00Z',
+       webViewLink:'#G1', _path:'/Мой диск/Код/app.js', _parent:'Код'},
+      {id:'G2', name:'app.js', mimeType:'application/javascript', size:48*1024, md5Checksum:'GGG777',
+       createdTime:'2026-06-04T10:00:00Z', modifiedTime:'2026-06-04T10:00:00Z',
+       webViewLink:'#G2', _path:'/Мой диск/Код/backup/app.js', _parent:'backup'},
       // Уникальный файл — не должен попасть ни в одну группу
       {id:'U1', name:'unique.txt', mimeType:'text/plain', size:1234, md5Checksum:'ZZZ999',
        createdTime:'2026-06-01T10:00:00Z', modifiedTime:'2026-06-01T10:00:00Z',
@@ -177,6 +288,6 @@
   }
 
   return {CATS, SIZES, MB, categoryOf, sizeBucket, isGoogleDoc, keyFor, buildGroups,
-          fileVisible, visibleGroups, pickKeep, autoSelect, protectSelect,
+          fileVisible, visibleGroups, groupWaste, totalBytes, pickKeep, autoSelect, protectSelect,
           parseBatchResponse, sampleFiles};
 });
