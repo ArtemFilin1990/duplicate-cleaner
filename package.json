@@ -1,0 +1,11 @@
+{
+  "name": "duplicate-cleaner",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Безопасный поиск, проверка и удаление дубликатов файлов на Google Диске (статичный SPA).",
+  "scripts": {
+    "test": "node --test",
+    "start": "python -m http.server 8000"
+  },
+  "license": "MIT"
+}
